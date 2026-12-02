@@ -1,0 +1,58 @@
+name: HUNTER MiniBench
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "After a successful dry-run test, submit autonomous MiniBench forecasts"
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: hunter-minibench
+  cancel-in-progress: false
+jobs:
+  forecast:
+    if: github.event_name == 'workflow_dispatch' || vars.HUNTER_LIVE == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Offline safety tests
+        run: python hunter.py --self-test
+      - name: Read-only connectivity check
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+        run: python hunter_probe.py
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - name: Start local model (no paid API)
+        run: |
+          docker run -d --name hunter-ollama -p 127.0.0.1:11434:11434 ollama/ollama
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+          docker exec hunter-ollama ollama pull qwen2.5:3b
+      - name: Test on unscored questions (no publishing)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          HUNTER_MODEL: ollama_chat/qwen2.5:3b
+        run: uv run python hunter.py --mode test_questions
+      - name: Submit autonomous MiniBench forecasts
+        if: (github.event_name == 'schedule' && vars.HUNTER_LIVE == '1') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          HUNTER_MODEL: ollama_chat/qwen2.5:3b
+          HUNTER_ALLOW_PUBLISH: '1'
+        run: uv run python hunter.py --mode minibench --publish
+      - name: Stop local model
+        if: always()
+        run: docker rm -f hunter-ollama || true
