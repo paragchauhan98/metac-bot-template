@@ -1,0 +1,26 @@
+name: HUNTER offline and read-only checks
+on:
+  workflow_dispatch:
+    inputs:
+      check_api:
+        description: "Read-only Metaculus connectivity check"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Offline policy tests
+        run: python hunter.py --self-test
+      - name: Check API connectivity without forecasting
+        if: ${{ inputs.check_api }}
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+        run: python hunter_probe.py
