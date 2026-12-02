@@ -19,13 +19,18 @@ def parse_args(argv=None):
 def validate_config(args, env):
     if args.publish and env.get("HUNTER_ALLOW_PUBLISH") != "1":
         raise ValueError("Publishing requires HUNTER_ALLOW_PUBLISH=1 as well as --publish")
-    for key in ("METACULUS_TOKEN", "OPENROUTER_API_KEY", "HUNTER_MODEL"):
-        if env.get(key, "").strip() in ("", "REPLACE_ME", "your-token-here", "your-api-key-here"):
+    missing = ("", "REPLACE_ME", "your-token-here", "your-api-key-here")
+    for key in ("METACULUS_TOKEN", "HUNTER_MODEL"):
+        if env.get(key, "").strip() in missing:
             raise ValueError(f"Missing configuration: {key}")
     model = env["HUNTER_MODEL"].strip()
-    if not model.startswith("openrouter/") or model.count("/") < 2:
-        raise ValueError("HUNTER_MODEL must be an approved openrouter/provider/model identifier")
-    return model
+    if model == "ollama_chat/qwen2.5:3b":
+        return model
+    if model.startswith("openrouter/") and model.count("/") >= 2:
+        if env.get("OPENROUTER_API_KEY", "").strip() in missing:
+            raise ValueError("Missing configuration: OPENROUTER_API_KEY")
+        return model
+    raise ValueError("Unsupported model configuration")
 
 
 def binary_prompt(question, research, today):
@@ -80,6 +85,11 @@ def run_self_tests():
             with self.assertRaises(ValueError):
                 validate_config(parse_args([]), self.env)
 
+        def test_local_model_no_paid_key(self):
+            del self.env["OPENROUTER_API_KEY"]
+            self.env["HUNTER_MODEL"] = "ollama_chat/qwen2.5:3b"
+            self.assertEqual(validate_config(parse_args([]), self.env), self.env["HUNTER_MODEL"])
+
         def test_invalid_model(self):
             self.env["HUNTER_MODEL"] = "unapproved-model"
             with self.assertRaises(ValueError):
@@ -122,13 +132,16 @@ def main():
     logging.basicConfig(level=logging.INFO)
     # Deliberately pin all LLM roles to the configured OpenRouter model.
     # No paid research provider is implicitly selected.
-    llm = GeneralLlm(model=model, temperature=0.2, timeout=90, allowed_tries=2)
+    local = model.startswith("ollama_chat/")
+    llm_kwargs = {"api_base": "http://127.0.0.1:11434"} if local else {}
+    llm = GeneralLlm(model=model, temperature=0.2, timeout=300 if local else 90,
+                     allowed_tries=2, **llm_kwargs)
     researcher = "no_research"
-    if os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"):
+    if not local and os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"):
         researcher = "asknews/news-summaries"
     bot = HunterBot(
         research_reports_per_question=1,
-        predictions_per_research_report=3,
+        predictions_per_research_report=1 if local else 3,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=args.publish,
         folder_to_save_reports_to=None,
@@ -142,7 +155,10 @@ def main():
     reports = asyncio.run(bot.forecast_on_tournament(tournament, return_exceptions=True))
     bot.log_report_summary(reports)
     print_run_summary_banner(reports, will_publish=args.publish)
-    return 1 if any(isinstance(report, BaseException) for report in reports) else 0
+    if args.mode == "test_questions" and not reports:
+        print("No testing-area reports; smoke test inconclusive.")
+        return 1
+    return 1 if any(isinstance(report, BaseException) or getattr(report, "errors", []) for report in reports) else 0
 
 
 if __name__ == "__main__":
