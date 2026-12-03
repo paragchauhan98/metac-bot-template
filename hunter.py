@@ -95,10 +95,62 @@ def parse_binary_probability(reasoning):
     return max(0.01, min(0.99, percent / 100))
 
 
+
+def parse_unit_multiplier(reasoning, dates=False):
+    """Only convert an explicitly declared multiplier of the question's API unit."""
+    import re
+    lines = reasoning.splitlines()
+    declarations = [(i, line.strip()) for i, line in enumerate(lines)
+                    if re.match(r"(?i)^\s*Unit multiplier\s*:", line)]
+    if not declarations:
+        return 1
+    if dates or len(declarations) != 1:
+        raise ValueError("Unexpected or conflicting unit multiplier")
+    i, declaration = declarations[0]
+    match = re.fullmatch(r"(?i)Unit multiplier:\s*(1|1000|1000000|1000000000)", declaration)
+    if not match:
+        raise ValueError("Invalid unit multiplier; use 1, 1000, 1000000, or 1000000000")
+    if i + 1 >= len(lines) or not re.match(r"(?i)^\s*Percentile\s+", lines[i+1]):
+        raise ValueError("Unit multiplier must be immediately before the percentile block")
+    return int(match.group(1))
+
+
+def numeric_unit_context(question):
+    """Describe the API's actual scale, independently of the displayed prose."""
+    from decimal import Decimal
+    lower = format(Decimal(str(question.lower_bound)), "f")
+    upper = format(Decimal(str(question.upper_bound)), "f")
+    units = question.unit_of_measure or "unitless number"
+    return (
+        f"\nAPI numeric unit: {units}. Actual API lower bound: {lower}; "
+        f"actual API upper bound: {upper}. "
+        f"Lower bound open: {question.open_lower_bound}; upper bound open: {question.open_upper_bound}. "
+        "These bounds are in API units, not thousands or millions unless that is the stated API unit. "
+        "Open bounds can be exceeded when justified; do not force an estimate into the range. "
+        "For instance, if using a million API units, write 1000000 for one million with multiplier 1, "
+        "or write 1 with multiplier 1000000. Never infer or silently change the unit."
+    )
+
+
+def distribution_retry_feedback(exc):
+    """Give the model concrete validation feedback; do not mechanically rescale."""
+    detail = str(exc).strip().replace("\n", " ")[:900]
+    return (
+        "\nPrevious distribution rejected by validation: " + detail +
+        "\nCheck the original question, actual API units and full bounds again. "
+        "Recalculate independently; do not merely multiply values to fit the range. "
+        "If you intended abbreviated values, explicitly declare their multiplier of the API unit. "
+        "Follow the required format; abstain if no defensible distribution is available."
+    )
+
+
 def parse_percentiles(reasoning, dates=False):
     """Read one explicit six-point distribution; never invent missing values."""
     import re
     import math
+    if re.search(r"(?im)^\s*(?:Status:\s*)?ABSTAIN\s*$", reasoning):
+        raise ValueError("Model abstained; no distribution is safe to publish")
+    multiplier = parse_unit_multiplier(reasoning, dates)
     labels = (10, 20, 40, 60, 80, 90)
     rows = re.findall(r"(?im)^\s*(?:[-*]\s*)?Percentile\s+(\d+(?:\.\d+)?)%?\s*:\s*(.*?)\s*$", reasoning)
     if len(rows) != len(labels):
@@ -119,7 +171,7 @@ def parse_percentiles(reasoning, dates=False):
         else:
             if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", raw):
                 raise ValueError("Expected a plain numeric value in requested units")
-            value = float(raw)
+            value = float(raw) * multiplier
         if not math.isfinite(value):
             raise ValueError("Non-finite percentile value")
         values.append(value)
@@ -240,6 +292,33 @@ def run_self_tests():
                 self.assertEqual(calls, 2)
             asyncio.run(scenario())
 
+
+        def test_explicit_numeric_scale(self):
+            rows = "\n".join(f"Percentile {k}: {i}" for i, k in enumerate((10,20,40,60,80,90), 2))
+            self.assertEqual(parse_percentiles(rows)[0], (0.1, 2.0))
+            self.assertEqual(parse_percentiles("Unit multiplier: 1000\n" + rows)[0], (0.1, 2000.0))
+            self.assertEqual(parse_percentiles("Unit multiplier: 1000000\n" + rows)[-1], (0.9, 7000000.0))
+
+        def test_ambiguous_scale_rejected(self):
+            rows = "\n".join(f"Percentile {k}: {i}" for i, k in enumerate((10,20,40,60,80,90)))
+            for invalid in ("Unit multiplier: million\n" + rows,
+                            "Unit multiplier: 1000\nUnit multiplier: 1\n" + rows,
+                            "Unit multiplier: 1000\nOther text\n" + rows,
+                            "Status: ABSTAIN\n" + rows,
+                            rows.replace("90: 5", "90: 5 million")):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    parse_percentiles(invalid)
+            with self.assertRaises(ValueError):
+                parse_unit_multiplier("Unit multiplier: 1\n" + rows, dates=True)
+
+        def test_unit_context_and_retry_feedback(self):
+            question = SimpleNamespace(lower_bound=4000000.0, upper_bound=10000000.0,
+                                       unit_of_measure="USD", open_lower_bound=False, open_upper_bound=True)
+            prompt = numeric_unit_context(question)
+            for expected in ("USD", "4000000", "10000000", "upper bound open: True"):
+                self.assertIn(expected, prompt)
+            self.assertIn("wrong unit", distribution_retry_feedback(ValueError("wrong unit")))
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PolicyTests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -310,7 +389,12 @@ def main():
 
         async def _strict_distribution(self, question, prompt, dates=False):
             from forecasting_tools import NumericDistribution, Percentile, ReasonedPrediction
-            prompt += "\nKeep your rationale under 150 words. Return exactly six final lines: Percentile 10: value, then 20, 40, 60, 80, 90, each on its own line. No markdown, units, commas, or comments on these lines. Use the requested units or ISO dates. If already resolved, do not provide a distribution."
+            prompt += "\nKeep your rationale under 150 words. Return exactly six final lines: Percentile 10: value, then 20, 40, 60, 80, 90, each on its own line. No markdown, unit suffixes, commas, or comments on these lines. If already resolved or not defensibly forecastable, end with Status: ABSTAIN instead."
+            if dates:
+                prompt += "\nUse ISO dates; never declare a unit multiplier."
+            else:
+                prompt += numeric_unit_context(question)
+                prompt += "\nImmediately before the six lines, write Unit multiplier: 1 for full API-unit values, or explicitly choose 1000, 1000000, or 1000000000 if all six values are expressed in that multiple of the stated API unit. Use the same multiplier for every percentile."
             for attempt in range(3):
                 reasoning = await self.get_llm("default", "llm").invoke(prompt)
                 try:
@@ -318,10 +402,10 @@ def main():
                     prediction = NumericDistribution.from_question(
                         [Percentile(percentile=k, value=v) for k, v in pairs], question)
                     return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
-                except ValueError:
+                except ValueError as exc:
                     if attempt == 2:
                         raise
-                    prompt += "\nPrevious response failed validation. Follow the six-line format exactly; values must increase. Do not invent missing information."
+                    prompt += distribution_retry_feedback(exc)
 
         async def _numeric_prompt_to_forecast(self, question, prompt):
             return await self._strict_distribution(question, prompt)
