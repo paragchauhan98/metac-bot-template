@@ -58,6 +58,29 @@ Provide a concise rationale and end with Probability: ZZ%, where ZZ is between 0
 
 
 
+
+def parse_binary_probability(reasoning):
+    """Parse an explicit final percentage, never infer a probability from prose."""
+    import re
+    lines = [line.strip() for line in reasoning.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError("Missing binary response")
+    # Accept Markdown emphasis around the final answer, but no implicit scale.
+    normalized = [line.replace("**", "").strip() for line in lines]
+    if any(re.fullmatch(r"(?i)(?:Status:\s*)?ABSTAIN", line) for line in normalized):
+        raise ValueError("Model abstained; no forecast is safe to publish")
+    candidates = [line for line in normalized if re.match(r"(?i)^Probability\s*:", line)]
+    if len(candidates) != 1 or candidates[0] != normalized[-1]:
+        raise ValueError("Expected one final explicit probability")
+    match = re.fullmatch(r"(?i)Probability\s*:\s*(\d+(?:\.\d+)?)\s*%", candidates[0])
+    if not match:
+        raise ValueError("Probability must be an explicit percentage")
+    percent = float(match.group(1))
+    if not 0 <= percent <= 100:
+        raise ValueError("Probability out of range")
+    return max(0.01, min(0.99, percent / 100))
+
+
 def parse_percentiles(reasoning, dates=False):
     """Read one explicit six-point distribution; never invent missing values."""
     import re
@@ -151,6 +174,18 @@ def run_self_tests():
             rows = "\n".join(f"Percentile {k}: 2027-01-0{i}" for i, k in enumerate((10,20,40,60,80,90), 1))
             self.assertEqual(len(parse_percentiles(rows, dates=True)), 6)
 
+
+        def test_binary_parser_valid(self):
+            self.assertEqual(parse_binary_probability("Rationale.\nProbability: 35%"), 0.35)
+            self.assertEqual(parse_binary_probability("**Probability: 0%**"), 0.01)
+            self.assertEqual(parse_binary_probability("Probability: 100%"), 0.99)
+            self.assertEqual(parse_binary_probability("Probability: 12.5%"), 0.125)
+
+        def test_binary_parser_rejects_unsafe_output(self):
+            for response in ("", "No JSON found", "Status: ABSTAIN", "Status: ABSTAIN\nProbability: 50%", "Probability: 0.5", "Probability: 101%", "Probability: 10%\nProbability: 90%", "Probability: 50%\nMore text", "Probability: NaN%"):
+                with self.subTest(response=response), self.assertRaises(ValueError):
+                    parse_binary_probability(response)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PolicyTests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -177,6 +212,20 @@ def main():
             prompt += self._get_conditional_disclaimer_if_necessary(question) or ""
             return await self._binary_prompt_to_forecast(question, prompt)
 
+
+
+        async def _binary_prompt_to_forecast(self, question, prompt):
+            from forecasting_tools import ReasonedPrediction
+            prompt += "\nThe API selected this question for forecasting. Do not assume an official resolution from your own recollection. The event may appear to have occurred but its formal resolution criteria and evidence can remain uncertain. Distinguish those cases and never assert unverified facts. End with exactly one line Probability: ZZ% if you can make a defensible forecast, or Status: ABSTAIN if not. Do not supply a probability with an abstention."
+            for attempt in range(3):
+                reasoning = await self.get_llm("default", "llm").invoke(prompt)
+                try:
+                    probability = parse_binary_probability(reasoning)
+                    return ReasonedPrediction(prediction_value=probability, reasoning=reasoning)
+                except ValueError:
+                    if attempt == 2:
+                        raise
+                    prompt += "\nReassess the formal resolution criteria and available evidence independently. Do not assume a past resolution without verification. If uncertain, acknowledge it. Follow the final-line format exactly; abstain rather than invent evidence."
 
         async def _strict_distribution(self, question, prompt, dates=False):
             from forecasting_tools import NumericDistribution, Percentile, ReasonedPrediction
