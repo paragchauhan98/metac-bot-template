@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   forecast:
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'schedule' && vars.HUNTER_LIVE == '1')
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'schedule' && vars.HUNTER_LIVE == '1' && vars.HUNTER_VALIDATED_SHA == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -44,18 +44,26 @@ jobs:
             sleep 2
           done
           curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
-          docker exec hunter-ollama ollama pull qwen2.5:3b
+          docker exec hunter-ollama ollama pull qwen2.5:7b
       - name: Test on unscored questions (no publishing)
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
-          HUNTER_MODEL: ollama_chat/qwen2.5:3b
-        run: uv run python hunter.py --mode test_questions
+          HUNTER_MODEL: ollama_chat/qwen2.5:7b
+        run: uv run python hunter.py --mode test_questions --evaluation-output hunter-evaluation.json
+      - name: Retain unscored evaluation snapshot
+        if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+        uses: actions/upload-artifact@v4
+        with:
+          name: hunter-evaluation-${{ github.run_id }}
+          path: hunter-evaluation.json
+          retention-days: 30
+          if-no-files-found: ignore
       - name: Submit autonomous MiniBench forecasts
-        if: (github.event_name == 'schedule' && vars.HUNTER_LIVE == '1') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+        if: (github.event_name == 'schedule' && vars.HUNTER_LIVE == '1' && vars.HUNTER_VALIDATED_SHA == github.sha) || (github.event_name == 'workflow_dispatch' && inputs.publish)
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
-          HUNTER_MODEL: ollama_chat/qwen2.5:3b
+          HUNTER_MODEL: ollama_chat/qwen2.5:7b
           HUNTER_ALLOW_PUBLISH: '1'
         run: uv run python hunter.py --mode minibench --publish
       - name: Stop local model
