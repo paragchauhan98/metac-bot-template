@@ -26,7 +26,7 @@ def validate_config(args, env):
         if env.get(key, "").strip() in missing:
             raise ValueError(f"Missing configuration: {key}")
     model = env["HUNTER_MODEL"].strip()
-    if model == "ollama_chat/qwen2.5:3b":
+    if model in ("ollama_chat/qwen2.5:3b", "ollama_chat/qwen2.5:7b"):
         return model
     if model.startswith("openrouter/") and model.count("/") >= 2:
         if env.get("OPENROUTER_API_KEY", "").strip() in missing:
@@ -282,14 +282,18 @@ def value_schema(kind, option_count=0):
             raise ValueError("Expected at least two options")
         return object_schema({f"option_{i}": PROBABILITY_SCHEMA
                               for i in range(1, option_count + 1)})
+    # Elicit a lower quantile and positive gaps, rather than six independent values.
     if kind == "numeric":
         return object_schema({
             "unit_multiplier": {"type": "integer", "enum": [1, 1000, 1000000, 1000000000]},
-            **{k: {"type": "number"} for k in QUANTILES}
+            "p10": {"type": "number"},
+            **{f"gap_to_{k}": {"type": "number", "exclusiveMinimum": 0} for k in QUANTILES[1:]}
         })
     if kind == "date":
-        return object_schema({k: {"type": "string", "description": "ISO date YYYY-MM-DD"}
-                              for k in QUANTILES})
+        return object_schema({
+            "p10": {"type": "string", "description": "ISO date or UTC timestamp"},
+            **{f"days_to_{k}": {"type": "number", "exclusiveMinimum": 0} for k in QUANTILES[1:]}
+        })
     raise ValueError("Unsupported forecast kind")
 
 
@@ -317,9 +321,15 @@ def exact_keys(data, keys):
 
 def finite_number(value):
     import math
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float):
         raise ValueError("Expected a finite JSON number")
-    return float(value)
+    try:
+        value = float(value)
+    except OverflowError as exc:
+        raise ValueError("Numeric value exceeds supported range") from exc
+    if not math.isfinite(value):
+        raise ValueError("Expected a finite JSON number")
+    return value
 
 
 def validate_decision(data):
@@ -355,14 +365,27 @@ def validate_structured_values(data, kind, options=()):
         multiplier = data["unit_multiplier"]
         if type(multiplier) is not int or multiplier not in (1,1000,1000000,1000000000):
             raise ValueError("Invalid explicit API-unit multiplier")
-        values = [finite_number(finite_number(data[k])*multiplier) for k in QUANTILES]
+        values = [finite_number(finite_number(data["p10"]) * multiplier)]
+        for k in QUANTILES[1:]:
+            gap = finite_number(data[f"gap_to_{k}"])
+            if gap <= 0:
+                raise ValueError("Each numeric quantile gap must be strictly positive")
+            values.append(finite_number(values[-1] + gap * multiplier))
     else:
-        values = []
-        for k in QUANTILES:
-            raw = data[k]
-            if type(raw) is not str or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-                raise ValueError("Expected ISO date YYYY-MM-DD")
-            values.append(datetime.fromisoformat(raw).replace(tzinfo=timezone.utc).timestamp())
+        raw = data["p10"]
+        if type(raw) is not str or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?", raw):
+            raise ValueError("Expected ISO date or UTC timestamp")
+        values = [datetime.fromisoformat(raw.replace("Z","+00:00")).replace(tzinfo=timezone.utc).timestamp()]
+        for k in QUANTILES[1:]:
+            gap = finite_number(data[f"days_to_{k}"])
+            if gap <= 0:
+                raise ValueError("Each date quantile gap must be strictly positive")
+            value = finite_number(values[-1] + gap * 86400)
+            try:
+                datetime.fromtimestamp(value, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise ValueError("Date outside supported calendar range") from exc
+            values.append(value)
     if any(a >= b for a,b in zip(values, values[1:])):
         raise ValueError("Quantile values must strictly increase; do not sort or invent values")
     return list(zip((.1,.2,.4,.6,.8,.9), values))
@@ -419,8 +442,8 @@ async def structured_forecast(call, context, kind, options, build_prediction):
     instructions = {
         "binary": "Return the event probability in percent, not a fraction.",
         "choice": "Return one percentage per numbered option in original order, summing to 100.",
-        "numeric": "Return six strictly increasing quantile values in the question's API units. Prefer multiplier 1; declare a different multiplier only if all six values explicitly use that multiple of the API unit. Do not confuse probability labels with values.",
-        "date": "Return six strictly increasing ISO calendar dates YYYY-MM-DD. Quantile labels are fixed by the schema."
+        "numeric": "Return p10 as the 10th percentile, then each gap_to_pXX as the positive difference from the PREVIOUS percentile, not the percentile value. The cumulative gaps form p20, p40, p60, p80, p90. Use the question API units for both anchor and gaps, with multiplier 1 unless all are explicitly abbreviated. Consider plausible low, central and high outcomes before choosing gaps.",
+        "date": "Return p10 as an ISO date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ), then each days_to_pXX as the strictly positive number of days from the PREVIOUS percentile. Fractional days are allowed. These gaps accumulate to form later dates; choose gaps appropriate to the event horizon."
     }[kind]
     value_prompt = context + "\nPrior assessment (unverified model analysis): " + rationale + "\n" + instructions
     for attempt in range(3):
@@ -620,17 +643,17 @@ def run_self_tests():
         def test_structured_values_all_types(self):
             self.assertEqual(validate_structured_values({"probability_percent":35},"binary"), .35)
             self.assertEqual(validate_structured_values({"option_1":25,"option_2":75},"choice",["A","B"]), [("A",.25),("B",.75)])
-            numeric = {"unit_multiplier":1000000, **dict(zip(QUANTILES,range(1,7)))}
+            numeric = {"unit_multiplier":1000000, "p10":1, **{f"gap_to_{k}":1 for k in QUANTILES[1:]}}
             self.assertEqual(validate_structured_values(numeric,"numeric")[-1],(.9,6000000.0))
-            dates = dict(zip(QUANTILES,[f"2027-01-0{i}" for i in range(1,7)]))
+            dates = {"p10":"2027-01-01", **{f"days_to_{k}":1 for k in QUANTILES[1:]}}
             self.assertEqual(len(validate_structured_values(dates,"date")),6)
             for data, kind, options in [({"probability_percent":True},"binary",[]),
                 ({"probability_percent":101},"binary",[]),
                 ({"probability_percent":35,"decision":"abstain"},"binary",[]),
                 ({"option_1":20,"option_2":20},"choice",["A","B"]),
-                ({**numeric,"p90":1},"numeric",[]),
+                ({**numeric,"gap_to_p90":0},"numeric",[]),
                 ({**numeric,"unit_multiplier":True},"numeric",[]),
-                ({**dates,"p90":"2027-02-30"},"date",[])]:
+                ({**dates,"p10":"2027-02-30"},"date",[])]:
                 with self.subTest(kind=kind), self.assertRaises(ValueError):
                     validate_structured_values(data,kind,options)
 
@@ -669,6 +692,25 @@ def run_self_tests():
             with patch("urllib.request.urlopen",return_value=io.BytesIO(json.dumps(envelope).encode())):
                 with self.assertRaises(ValueError):
                     ollama_structured_request("ollama_chat/qwen2.5:3b","test",value_schema("binary"))
+
+
+        def test_ordered_gap_representation(self):
+            numeric = {"unit_multiplier":1,"p10":-10,**{f"gap_to_{k}":2 for k in QUANTILES[1:]}}
+            self.assertEqual([v for _,v in validate_structured_values(numeric,"numeric")], [-10,-8,-6,-4,-2,0])
+            for gap in (0,-1,True,1e-300):
+                bad = {**numeric,"gap_to_p20":gap}
+                with self.assertRaises(ValueError):
+                    validate_structured_values(bad,"numeric")
+            dates = {"p10":"2027-01-01T00:00:00Z",**{f"days_to_{k}":0.25 for k in QUANTILES[1:]}}
+            points = validate_structured_values(dates,"date")
+            self.assertEqual(points[-1][1]-points[0][1], 5*21600)
+            with self.assertRaises(ValueError):
+                validate_structured_values({**dates,"days_to_p60":0},"date")
+
+        def test_larger_model_optional(self):
+            self.env["HUNTER_MODEL"] = "ollama_chat/qwen2.5:7b"
+            del self.env["OPENROUTER_API_KEY"]
+            self.assertEqual(validate_config(parse_args([]),self.env),self.env["HUNTER_MODEL"])
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PolicyTests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
