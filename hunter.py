@@ -57,6 +57,40 @@ Provide a concise rationale and end with Probability: ZZ%, where ZZ is between 0
 """
 
 
+
+def parse_percentiles(reasoning, dates=False):
+    """Read one explicit six-point distribution; never invent missing values."""
+    import re
+    import math
+    labels = (10, 20, 40, 60, 80, 90)
+    rows = re.findall(r"(?im)^\s*(?:[-*]\s*)?Percentile\s+(\d+(?:\.\d+)?)%?\s*:\s*(.*?)\s*$", reasoning)
+    if len(rows) != len(labels):
+        raise ValueError("Expected exactly six explicit percentile rows")
+    keys = tuple(float(k) for k, _ in rows)
+    if keys == labels:
+        keys = tuple(k / 100 for k in keys)
+    elif keys != tuple(k / 100 for k in labels):
+        raise ValueError("Unexpected or mixed percentile scale")
+    values = []
+    for _, raw in rows:
+        raw = raw.strip()
+        if dates:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?", raw):
+                raise ValueError("Invalid date percentile")
+            value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            value = value.replace(tzinfo=timezone.utc).timestamp()
+        else:
+            if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", raw):
+                raise ValueError("Expected a plain numeric value in requested units")
+            value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("Non-finite percentile value")
+        values.append(value)
+    if any(a >= b for a, b in zip(values, values[1:])):
+        raise ValueError("Percentile values must strictly increase")
+    return list(zip(keys, values))
+
+
 def run_self_tests():
     import unittest
     from types import SimpleNamespace
@@ -103,6 +137,20 @@ def run_self_tests():
                          "base rate", "counterargument", "Probability: ZZ%"):
                 self.assertIn(item, prompt)
 
+
+        def test_percentile_parser(self):
+            rows = "\n".join(f"Percentile {k}: {i}" for i, k in enumerate((10,20,40,60,80,90)))
+            self.assertEqual(parse_percentiles(rows)[0], (0.1, 0.0))
+            decimal = "\n".join(f"Percentile {k/100}: {i}" for i, k in enumerate((10,20,40,60,80,90)))
+            self.assertEqual(parse_percentiles(rows), parse_percentiles(decimal))
+            for invalid in (rows.replace("Percentile 20", "Percentile 0.2"), rows + "\nPercentile 90: 9", rows.replace("90: 5", "90: 0"), "malformed JSON", rows.replace("90: 5", "90: NaN")):
+                with self.assertRaises(ValueError):
+                    parse_percentiles(invalid)
+
+        def test_date_parser(self):
+            rows = "\n".join(f"Percentile {k}: 2027-01-0{i}" for i, k in enumerate((10,20,40,60,80,90), 1))
+            self.assertEqual(len(parse_percentiles(rows, dates=True)), 6)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PolicyTests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -129,6 +177,28 @@ def main():
             prompt += self._get_conditional_disclaimer_if_necessary(question) or ""
             return await self._binary_prompt_to_forecast(question, prompt)
 
+
+        async def _strict_distribution(self, question, prompt, dates=False):
+            from forecasting_tools import NumericDistribution, Percentile, ReasonedPrediction
+            prompt += "\nReturn exactly six final lines: Percentile 10: value, then 20, 40, 60, 80, 90, each on its own line. No markdown, units, commas, or comments on these lines. Use the requested units or ISO dates. If already resolved, do not provide a distribution."
+            for attempt in range(3):
+                reasoning = await self.get_llm("default", "llm").invoke(prompt)
+                try:
+                    pairs = parse_percentiles(reasoning, dates)
+                    prediction = NumericDistribution.from_question(
+                        [Percentile(percentile=k, value=v) for k, v in pairs], question)
+                    return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
+                except ValueError:
+                    if attempt == 2:
+                        raise
+                    prompt += "\nPrevious response failed validation. Follow the six-line format exactly; values must increase. Do not invent missing information."
+
+        async def _numeric_prompt_to_forecast(self, question, prompt):
+            return await self._strict_distribution(question, prompt)
+
+        async def _date_prompt_to_forecast(self, question, prompt):
+            return await self._strict_distribution(question, prompt, dates=True)
+
     logging.basicConfig(level=logging.INFO)
     # Deliberately pin all LLM roles to the configured OpenRouter model.
     # No paid research provider is implicitly selected.
@@ -145,7 +215,7 @@ def main():
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=args.publish,
         folder_to_save_reports_to=None,
-        skip_previously_forecasted_questions=True,
+        skip_previously_forecasted_questions=args.mode != "test_questions",
         extra_metadata_in_explanation=True,
         llms={"default": llm, "parser": llm, "summarizer": llm, "researcher": researcher},
     )
