@@ -13,10 +13,13 @@ def parse_args(argv=None):
     parser.add_argument("--mode", choices=["minibench", "test_questions"], default="minibench")
     parser.add_argument("--publish", action="store_true", help="Explicitly authorize API submissions")
     parser.add_argument("--self-test", action="store_true", help="Offline tests; no API access")
+    parser.add_argument("--evaluation-output", help="Write unscored dry-run forecast snapshot for later evaluation")
     return parser.parse_args(argv)
 
 
 def validate_config(args, env):
+    if args.evaluation_output and (args.publish or args.mode != "test_questions"):
+        raise ValueError("Evaluation snapshots are only allowed for unscored dry runs")
     if args.publish and args.mode != "minibench":
         raise ValueError("Publishing is prohibited in test mode")
     if args.publish and env.get("HUNTER_ALLOW_PUBLISH") != "1":
@@ -198,8 +201,7 @@ def numeric_unit_context(question):
         f"Lower bound open: {question.open_lower_bound}; upper bound open: {question.open_upper_bound}. "
         "These bounds are in API units, not thousands or millions unless that is the stated API unit. "
         "Open bounds can be exceeded when justified; do not force an estimate into the range. "
-        "For instance, if using a million API units, write 1000000 for one million with multiplier 1, "
-        "or write 1 with multiplier 1000000. Never infer or silently change the unit."
+        "Write full numbers: one million API units is 1000000. Do not abbreviate or apply any multiplier."
     )
 
 
@@ -285,8 +287,7 @@ def value_schema(kind, option_count=0):
     # Elicit a lower quantile and positive gaps, rather than six independent values.
     if kind == "numeric":
         return object_schema({
-            "unit_multiplier": {"type": "integer", "enum": [1, 1000, 1000000, 1000000000]},
-            "p10": {"type": "number"},
+            "p10": {"type": "number", "description": "10th percentile in full API units"},
             **{f"gap_to_{k}": {"type": "number", "exclusiveMinimum": 0} for k in QUANTILES[1:]}
         })
     if kind == "date":
@@ -362,15 +363,12 @@ def validate_structured_values(data, kind, options=()):
             raise ValueError("Option percentages must sum to 100")
         return list(zip(options, (v/total for v in values)))
     if kind == "numeric":
-        multiplier = data["unit_multiplier"]
-        if type(multiplier) is not int or multiplier not in (1,1000,1000000,1000000000):
-            raise ValueError("Invalid explicit API-unit multiplier")
-        values = [finite_number(finite_number(data["p10"]) * multiplier)]
+        values = [finite_number(data["p10"])]
         for k in QUANTILES[1:]:
             gap = finite_number(data[f"gap_to_{k}"])
             if gap <= 0:
                 raise ValueError("Each numeric quantile gap must be strictly positive")
-            values.append(finite_number(values[-1] + gap * multiplier))
+            values.append(finite_number(values[-1] + gap))
     else:
         raw = data["p10"]
         if type(raw) is not str or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?", raw):
@@ -426,6 +424,8 @@ async def structured_forecast(call, context, kind, options, build_prediction):
         "Do not invent research or assume the event has officially resolved. "
         "Choose forecast if a defensible probabilistic estimate is possible even with uncertainty; "
         "otherwise choose abstain. Give a concise rationale (under 120 words). "
+        "Consider historical base rates, time horizon, counterevidence, and plausible alternatives. "
+        "Do not confuse an event with its resolution criterion or rely on unsupported current facts. "
         "Do not output a numerical forecast in this decision stage."
     )
     for attempt in range(3):
@@ -442,10 +442,10 @@ async def structured_forecast(call, context, kind, options, build_prediction):
     instructions = {
         "binary": "Return the event probability in percent, not a fraction.",
         "choice": "Return one percentage per numbered option in original order, summing to 100.",
-        "numeric": "Return p10 as the 10th percentile, then each gap_to_pXX as the positive difference from the PREVIOUS percentile, not the percentile value. The cumulative gaps form p20, p40, p60, p80, p90. Use the question API units for both anchor and gaps, with multiplier 1 unless all are explicitly abbreviated. Consider plausible low, central and high outcomes before choosing gaps.",
+        "numeric": "Return p10 as the 10th percentile, then each gap_to_pXX as the positive difference from the PREVIOUS percentile, not the percentile value. The cumulative gaps form p20, p40, p60, p80, p90. Use full API units for both anchor and gaps, never thousands or millions abbreviations. Consider plausible low, central and high outcomes before choosing gaps.",
         "date": "Return p10 as an ISO date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ), then each days_to_pXX as the strictly positive number of days from the PREVIOUS percentile. Fractional days are allowed. These gaps accumulate to form later dates; choose gaps appropriate to the event horizon."
     }[kind]
-    value_prompt = context + "\nPrior assessment (unverified model analysis): " + rationale + "\n" + instructions
+    value_prompt = context + "\nPrior assessment (unverified model analysis): " + rationale + "\n" + instructions + "\nCalibrate uncertainty: avoid overconfidence, account for base rates and distinguish assumptions from verified evidence."
     for attempt in range(3):
         try:
             data = await call(value_prompt, schema, attempt)
@@ -455,6 +455,26 @@ async def structured_forecast(call, context, kind, options, build_prediction):
             if attempt == 2:
                 raise
             value_prompt += "\nValidation rejected the previous response: " + str(exc).replace("\n", " ")[:700] + ". Reassess independently; do not mechanically force values into range."
+
+
+
+def write_evaluation_snapshot(path, reports, model):
+    """Store only unscored, valid forecast predictions and identifiers, not credentials."""
+    import json
+    from pathlib import Path
+    records = []
+    for report in reports:
+        if isinstance(report, BaseException) or getattr(report, "errors", []):
+            continue
+        prediction = report.prediction
+        if hasattr(prediction, "model_dump"):
+            prediction = prediction.model_dump(mode="json")
+        records.append({"question_url": str(report.question.page_url),
+                        "question_type": type(report.question).__name__,
+                        "prediction": prediction})
+    data = {"model": model, "captured_at_utc": datetime.now(timezone.utc).isoformat(),
+            "revision": os.getenv("GITHUB_SHA", "local"), "forecasts": records}
+    Path(path).write_text(json.dumps(data, allow_nan=False, indent=2), encoding="utf-8")
 
 
 def run_self_tests():
@@ -643,7 +663,7 @@ def run_self_tests():
         def test_structured_values_all_types(self):
             self.assertEqual(validate_structured_values({"probability_percent":35},"binary"), .35)
             self.assertEqual(validate_structured_values({"option_1":25,"option_2":75},"choice",["A","B"]), [("A",.25),("B",.75)])
-            numeric = {"unit_multiplier":1000000, "p10":1, **{f"gap_to_{k}":1 for k in QUANTILES[1:]}}
+            numeric = {"p10":1000000, **{f"gap_to_{k}":1000000 for k in QUANTILES[1:]}}
             self.assertEqual(validate_structured_values(numeric,"numeric")[-1],(.9,6000000.0))
             dates = {"p10":"2027-01-01", **{f"days_to_{k}":1 for k in QUANTILES[1:]}}
             self.assertEqual(len(validate_structured_values(dates,"date")),6)
@@ -695,7 +715,7 @@ def run_self_tests():
 
 
         def test_ordered_gap_representation(self):
-            numeric = {"unit_multiplier":1,"p10":-10,**{f"gap_to_{k}":2 for k in QUANTILES[1:]}}
+            numeric = {"p10":-10,**{f"gap_to_{k}":2 for k in QUANTILES[1:]}}
             self.assertEqual([v for _,v in validate_structured_values(numeric,"numeric")], [-10,-8,-6,-4,-2,0])
             for gap in (0,-1,True,1e-300):
                 bad = {**numeric,"gap_to_p20":gap}
@@ -711,6 +731,29 @@ def run_self_tests():
             self.env["HUNTER_MODEL"] = "ollama_chat/qwen2.5:7b"
             del self.env["OPENROUTER_API_KEY"]
             self.assertEqual(validate_config(parse_args([]),self.env),self.env["HUNTER_MODEL"])
+
+
+        def test_no_multiplier_and_full_units(self):
+            data = {"p10":4000000, **{f"gap_to_{k}":1000000 for k in QUANTILES[1:]}}
+            self.assertEqual(validate_structured_values(data,"numeric")[-1],(.9,9000000.0))
+            with self.assertRaises(ValueError):
+                validate_structured_values({**data,"unit_multiplier":1000000000},"numeric")
+
+        def test_evaluation_snapshot_excludes_failures_and_secrets(self):
+            import tempfile
+            import json
+            from pathlib import Path
+            q = SimpleNamespace(page_url="https://example.test/question")
+            r = SimpleNamespace(question=q,prediction=.4,errors=[],secret="never serialize")
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/"evaluation.json"
+                write_evaluation_snapshot(path,[r,ValueError("failure")],"ollama_chat/qwen2.5:7b")
+                result = json.loads(path.read_text())
+                self.assertEqual(len(result["forecasts"]),1)
+                self.assertEqual(result["forecasts"][0]["prediction"],.4)
+                self.assertNotIn("secret",path.read_text())
+            with self.assertRaises(ValueError):
+                validate_config(parse_args(["--evaluation-output","out.json"]), self.env)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PolicyTests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
@@ -921,6 +964,8 @@ End with one line per option, using its number and explicit percentage: Option 1
     reports = asyncio.run(bot.forecast_on_tournament(tournament, return_exceptions=True))
     valid, abstained, failed, passed = summarize_outcomes(reports, args.mode == "test_questions")
     print(f"HUNTER outcome: valid={valid}, abstained={abstained}, technical_failures={failed}, attempted={len(reports)}, publish_requested={args.publish}", flush=True)
+    if args.evaluation_output:
+        write_evaluation_snapshot(args.evaluation_output, reports, model)
     non_abstained = [r for r in reports if not (isinstance(r, BaseException) and is_abstention_error(r))]
     bot.log_report_summary(non_abstained, raise_errors=False)
     print_run_summary_banner(non_abstained, will_publish=args.publish)
