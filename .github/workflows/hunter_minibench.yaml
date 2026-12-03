@@ -6,6 +6,11 @@ on:
         description: "After a successful dry-run test, submit autonomous MiniBench forecasts"
         type: boolean
         default: false
+  push:
+    branches: [main]
+    paths:
+      - 'hunter.py'
+      - '.github/workflows/hunter_minibench.yaml'
   schedule:
     - cron: '17,47 * * * *'
 permissions:
@@ -15,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   forecast:
-    if: github.event_name == 'workflow_dispatch' || vars.HUNTER_LIVE == '1'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'schedule' && vars.HUNTER_LIVE == '1')
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -41,7 +46,7 @@ jobs:
           curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
           docker exec hunter-ollama ollama pull qwen2.5:3b
       - name: Test on unscored questions (no publishing)
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           HUNTER_MODEL: ollama_chat/qwen2.5:3b
