@@ -53,10 +53,24 @@ Reason in this order:
 4. Describe the strongest plausible counterargument and what would change the estimate.
 5. Check that the implied odds and time horizon are realistic. Avoid unjustified extremes.
 If information is missing, acknowledge uncertainty rather than fabricate citations.
-Provide a concise rationale and end with Probability: ZZ%, where ZZ is between 0 and 100.
+Provide a concise rationale of at most 150 words and end with Probability: ZZ%, where ZZ is between 0 and 100.
 """
 
 
+
+
+
+async def invoke_serially_with_retry(invoke, lock, timeout_errors, *, delay=5):
+    """Serialize local requests and retry only transient timeouts, at most once."""
+    async with lock:
+        for attempt in range(2):
+            try:
+                return await invoke()
+            except timeout_errors:
+                if attempt == 1:
+                    raise
+                logging.warning("Local model timed out; retrying once after cooldown.")
+                await asyncio.sleep(delay)
 
 
 def parse_binary_probability(reasoning):
@@ -186,6 +200,46 @@ def run_self_tests():
                 with self.subTest(response=response), self.assertRaises(ValueError):
                     parse_binary_probability(response)
 
+
+        def test_timeout_retry_and_serialization(self):
+            async def scenario():
+                lock = asyncio.Lock()
+                active = 0
+                peak = 0
+                calls = 0
+                async def fake():
+                    nonlocal active, peak, calls
+                    calls += 1
+                    active += 1
+                    peak = max(peak, active)
+                    try:
+                        await asyncio.sleep(0)
+                        if calls == 1:
+                            raise TimeoutError("simulated")
+                        return "ok"
+                    finally:
+                        active -= 1
+                result = await asyncio.gather(*[
+                    invoke_serially_with_retry(fake, lock, (TimeoutError,), delay=0)
+                    for _ in range(2)
+                ])
+                self.assertEqual(result, ["ok", "ok"])
+                self.assertEqual(calls, 3)
+                self.assertEqual(peak, 1)
+            asyncio.run(scenario())
+
+        def test_timeout_retry_is_bounded(self):
+            async def scenario():
+                calls = 0
+                async def always_timeout():
+                    nonlocal calls
+                    calls += 1
+                    raise TimeoutError("simulated")
+                with self.assertRaises(TimeoutError):
+                    await invoke_serially_with_retry(always_timeout, asyncio.Lock(), (TimeoutError,), delay=0)
+                self.assertEqual(calls, 2)
+            asyncio.run(scenario())
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PolicyTests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -206,7 +260,34 @@ def main():
     from bot_helpers import print_startup_banner, print_run_summary_banner
     from forecasting_tools import GeneralLlm, MetaculusClient
 
+
+    # Serialize both questions and model invocations for the CPU-only local runner.
+    local = model.startswith("ollama_chat/")
+    request_lock = asyncio.Lock()
+    question_lock = asyncio.Lock()
+
+    class LocalSerialLlm(GeneralLlm):
+        async def invoke(self, prompt, system_prompt=None):
+            from litellm import Timeout as LiteLLMTimeout
+            parent_invoke = super().invoke
+            return await invoke_serially_with_retry(
+                lambda: parent_invoke(prompt, system_prompt=system_prompt),
+                request_lock, (TimeoutError, LiteLLMTimeout),
+            )
+
     class HunterBot(FallTemplateBot2026):
+        async def _run_individual_question(self, question):
+            if local:
+                async with question_lock:
+                    return await super()._run_individual_question(question)
+            return await super()._run_individual_question(question)
+
+        async def run_research(self, question):
+            if local:
+                # No verified search source is configured; never generate fake research.
+                return ""
+            return await super().run_research(question)
+
         async def _run_forecast_on_binary(self, question, research):
             prompt = binary_prompt(question, research, datetime.now(timezone.utc).date().isoformat())
             prompt += self._get_conditional_disclaimer_if_necessary(question) or ""
@@ -229,7 +310,7 @@ def main():
 
         async def _strict_distribution(self, question, prompt, dates=False):
             from forecasting_tools import NumericDistribution, Percentile, ReasonedPrediction
-            prompt += "\nReturn exactly six final lines: Percentile 10: value, then 20, 40, 60, 80, 90, each on its own line. No markdown, units, commas, or comments on these lines. Use the requested units or ISO dates. If already resolved, do not provide a distribution."
+            prompt += "\nKeep your rationale under 150 words. Return exactly six final lines: Percentile 10: value, then 20, 40, 60, 80, 90, each on its own line. No markdown, units, commas, or comments on these lines. Use the requested units or ISO dates. If already resolved, do not provide a distribution."
             for attempt in range(3):
                 reasoning = await self.get_llm("default", "llm").invoke(prompt)
                 try:
@@ -249,12 +330,11 @@ def main():
             return await self._strict_distribution(question, prompt, dates=True)
 
     logging.basicConfig(level=logging.INFO)
-    # Deliberately pin all LLM roles to the configured OpenRouter model.
-    # No paid research provider is implicitly selected.
-    local = model.startswith("ollama_chat/")
-    llm_kwargs = {"api_base": "http://127.0.0.1:11434"} if local else {}
-    llm = GeneralLlm(model=model, temperature=0.2, timeout=300 if local else 90,
-                     allowed_tries=2, **llm_kwargs)
+    # Local retry policy is explicit; avoid nested SDK retries on timeout.
+    llm_kwargs = {"api_base": "http://127.0.0.1:11434", "max_tokens": 768} if local else {}
+    llm_class = LocalSerialLlm if local else GeneralLlm
+    llm = llm_class(model=model, temperature=0.2, timeout=600 if local else 90,
+                    allowed_tries=1 if local else 2, **llm_kwargs)
     researcher = "no_research"
     if not local and os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"):
         researcher = "asknews/news-summaries"
